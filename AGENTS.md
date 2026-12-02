@@ -18,14 +18,12 @@ Zahlenlotto is a Next.js-based lottery card generator that creates traditional 9
 ## Core Principles
 
 ### 1. Test-Driven Development
-**CRITICAL**: A task is ONLY considered complete when:
+A task is complete when:
 - ✅ All existing tests pass (`npm test`)
 - ✅ Lint passes (`npm run lint`)
 - ✅ New tests are written for new functionality
 - ✅ The build succeeds (`npm run build`)
 - ✅ Documentation is updated (if necessary) (`README.md` and `AGENTS.md`)
-
-**Never mark a task as done without running and passing all tests.**
 
 ### 2. Documentation Standards
 When changing functionality, update these files:
@@ -356,7 +354,6 @@ When fixing a bug:
 
 ### 11. Performance Considerations
 
-- Images optimized via Next.js Image component
 - Bundle size monitored via build output
 - CSS optimized with Tailwind's JIT compiler
 - Remove console logs in production (configured in `next.config.ts`)
@@ -371,7 +368,7 @@ Configuration in `vercel.json`:
 ## Important Notes
 
 - **Never skip tests**: Testing is mandatory, not optional
-- **Backwards compatibility**: Delete unused code completely, no compatibility hacks
+- **Backwards compatibility**: When your change makes code unused, delete it completely - no compatibility shims. Leave pre-existing dead code alone unless asked
 - **Error handling**: Only validate at boundaries, trust internal code
 - **Comments**: Only add where logic is non-obvious
 - **Types**: Leverage TypeScript, avoid `any` unless absolutely necessary
