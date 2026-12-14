@@ -343,7 +343,7 @@ returns `503` and the UI shows a sync warning rather than silently desyncing.
 
 **GitHub Actions:**
 - `ci.yml`: Runs on all PRs and pushes (lint, test, build)
-- `dependabot-auto-merge.yml`: Handles automatic dependency updates
+- `dependabot-auto-merge.yml`: Merges patch/minor Dependabot PRs; triggered by `workflow_run` when CI completes (no `pull_request_target`, which ended in `startup_failure` since 2026-12-07)
 
 ### 9. Development Workflow
 
