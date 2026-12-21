@@ -338,12 +338,15 @@ returns `503` and the UI shows a sync warning rather than silently desyncing.
 
 **Dependabot:**
 - Configured for weekly npm dependency updates
-- Auto-merge enabled for minor and patch versions
-- Requires all tests to pass before auto-merge
+- Auto-merge enabled for minor and patch versions (GitHub native auto-merge)
+- Requires the CI and Vercel checks to pass before merging (branch protection on `main`)
 
 **GitHub Actions:**
 - `ci.yml`: Runs on all PRs and pushes (lint, test, build)
-- `dependabot-auto-merge.yml`: Merges patch/minor Dependabot PRs; triggered by `workflow_run` when CI completes (no `pull_request_target`, which ended in `startup_failure` since 2026-12-07)
+- `dependabot-auto-merge.yml`: On each Dependabot PR, reads the `update-type` trailers and, if all are patch/minor, enables GitHub's native auto-merge (`gh pr merge --auto --squash`). Major updates are left for a human.
+  - The actual gate is branch protection on `main`: required status checks `test (24.x)` and `Vercel`, branches NOT required to be up to date (so a batch of Dependabot PRs all merge). Admins can still push to `main` directly.
+  - If you rename the CI job or matrix, update the required check name in the branch protection settings, or every PR will wait forever.
+  - If a Dependabot PR stays open: check its auto-merge state on the PR page and this workflow's run log (it prints the update types found).
 
 ### 9. Development Workflow
 
