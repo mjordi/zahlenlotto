@@ -344,6 +344,11 @@ returns `503` and the UI shows a sync warning rather than silently desyncing.
 **GitHub Actions:**
 - `ci.yml`: Runs on all PRs and pushes (lint, test, build)
 - `dependabot-auto-merge.yml`: Merges patch/minor Dependabot PRs; triggered by `workflow_run` when CI completes (no `pull_request_target`, which ended in `startup_failure` since 2026-12-07)
+  - `wait-for-checks` (per PR): waits for CI + the `Vercel` status, gates on Dependabot author, verified signature and `update-type` (patch/minor only)
+  - `decide` (one repo-wide lane): merges a PR whose branch contains `main`'s tip; a PR behind `main` without conflicts is re-tested by `verify` (merge with current `main`, same checks as `ci.yml`, read-only token; keep in sync) and then merged by `merge`
+  - After every merge or failed verification the workflow dispatches itself (`workflow_dispatch`), and CI on a push to `main` also triggers it, so the remaining open Dependabot PRs are re-checked instead of staying open after an earlier merge moved `main`
+  - A failed verification leaves a `Dependabot auto-merge verify` failure status naming the `main` commit; that PR is skipped until `main` moves. Conflicting PRs are left to Dependabot's rebase
+  - If a Dependabot PR stays open, read the workflow run log: it states each PR's state and the reason
 
 ### 9. Development Workflow
 

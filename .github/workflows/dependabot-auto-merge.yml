@@ -12,9 +12,27 @@ on:
   # `status` was dropped earlier: Vercel moved from the legacy commit-status
   # API to the Deployments API (see the Deployments-API comment below), so it
   # stopped firing the `status` events this used to listen for.
+  #
+  # Two more entry points reconcile every open Dependabot PR, because a merge
+  # leaves the others behind main and nothing else would re-check them (on
+  # 2026-12-21 Dependabot opened #176-#178 within a minute; #176 merged and
+  # #177/#178 were skipped as "diverged" and then sat open indefinitely):
+  #   * CI finished on a push to main   (workflow_run, event push)
+  #   * dispatched by itself after a merge or a failed verification
+  #     (workflow_dispatch; a GITHUB_TOKEN merge starts no push workflows)
+  #
+  # A PR whose branch already contains main's tip ("ahead") was tested by CI
+  # as exactly what the merge produces, so it merges straight away. A PR that
+  # is behind main but has no conflicts gets its merge with current main built
+  # and re-tested (verify job) first. If that re-test fails, a "Dependabot
+  # auto-merge verify" status on the PR records which main commit it failed
+  # against; the PR is skipped until main moves and the other PRs are checked.
+  # A conflicting PR is skipped: Dependabot rebases it, CI runs again, and
+  # that triggers this workflow again.
   workflow_run:
     workflows: [CI]
     types: [completed]
+  workflow_dispatch:
 
 jobs:
   wait-for-checks:
@@ -163,64 +181,271 @@ jobs:
             // Deliberately NOT doing the base-comparison/merge here: this job
             // runs with per-PR concurrency, so two PRs could both reach this
             // point against the same base moments apart. Hand off to the
-            // `merge` job below, which re-checks against the base's current
-            // tip and actually merges inside one repo-wide serialized lane —
-            // otherwise the second PR to merge could land on top of the
-            // first's change without ever having been tested against it.
-            core.info(`PR #${pr.number} eligible (sha ${sha}); handing off to the merge job`);
+            // `decide` job below, which re-checks against the base's current
+            // tip inside one repo-wide serialized lane, and re-tests the PR
+            // against current main (verify job) if main has moved on.
+            core.info(`PR #${pr.number} eligible (sha ${sha}); handing off to the decide job`);
             core.setOutput('eligible', 'true');
             core.setOutput('pr_number', String(pr.number));
             core.setOutput('sha', sha);
 
-  merge:
+  decide:
     needs: wait-for-checks
-    if: needs.wait-for-checks.outputs.eligible == 'true'
+    # always(): on workflow_dispatch and push-to-main runs wait-for-checks is
+    # skipped, and decide must still run to reconcile every open PR.
+    if: >-
+      always() &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'workflow_run' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_branch == github.event.repository.default_branch) ||
+       needs.wait-for-checks.outputs.eligible == 'true')
     permissions:
+      actions: write
+      contents: write
+      pull-requests: write
+      statuses: read
+    concurrency:
+      # Deliberately repo-wide and NOT per-PR, shared with the merge job: PR
+      # B's "is my base still current" check and its merge always happen
+      # strictly after PR A's merge has landed. This job does no polling, so
+      # one lane can't starve. queue: max keeps every pending run; the
+      # default single pending slot would silently cancel some.
+      group: dependabot-auto-merge-${{ github.repository }}
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      action: ${{ steps.decide.outputs.action }}
+      pr_number: ${{ steps.decide.outputs.pr_number }}
+      sha: ${{ steps.decide.outputs.sha }}
+      base_sha: ${{ steps.decide.outputs.base_sha }}
+    steps:
+      - name: Evaluate Dependabot PRs and merge the ready one
+        id: decide
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        env:
+          ELIGIBLE_PR: ${{ needs.wait-for-checks.outputs.pr_number }}
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const { owner, repo } = context.repo;
+            const base = context.payload.repository.default_branch;
+            const allowedTypes = new Set(['version-update:semver-patch', 'version-update:semver-minor']);
+            const newestFirst = (a, b) => new Date(b.created_at) - new Date(a.created_at);
+            const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+            core.setOutput('action', 'none');
+
+            // Returns 'ready', 'behind', 'wait' or 'skip', with a reason.
+            // Re-checks everything wait-for-checks checked, because on the
+            // dispatch/push path that job did not run.
+            async function evaluate(pr) {
+              const no = (state, reason) => ({ state, reason });
+              if (pr.state !== 'open') return no('skip', `is ${pr.state}`);
+              if (pr.draft) return no('skip', 'is a draft');
+              if (pr.user?.login !== 'dependabot[bot]') return no('skip', `author is ${pr.user?.login}`);
+              if (pr.head.repo?.full_name !== `${owner}/${repo}`) return no('skip', 'head is in a fork');
+              if (!pr.head.ref.startsWith('dependabot/')) return no('skip', `branch ${pr.head.ref} is not a Dependabot branch`);
+              if (pr.base.ref !== base) return no('skip', `base is ${pr.base.ref}`);
+              const sha = pr.head.sha;
+
+              const { data: commit } = await github.rest.repos.getCommit({ owner, repo, ref: sha });
+              if (commit.author?.login !== 'dependabot[bot]') return no('skip', `commit author is ${commit.author?.login}`);
+              if (commit.commit.verification?.verified !== true) return no('skip', 'commit signature not verified');
+              const updateTypes = [...commit.commit.message.matchAll(/^\s*update-type:\s*(\S+)\s*$/gm)].map(m => m[1]);
+              if (updateTypes.length === 0) return no('skip', 'no update-type trailer');
+              if (updateTypes.some(t => !allowedTypes.has(t))) return no('skip', `needs human review (${updateTypes.join(', ')})`);
+
+              // Newest CI run for this exact head. run.pull_requests is often
+              // empty, so pin it by head_sha + branch + repo instead.
+              const { data: { workflow_runs } } = await github.rest.actions.listWorkflowRunsForRepo({
+                owner, repo, event: 'pull_request', head_sha: sha, per_page: 100
+              });
+              const ci = workflow_runs
+                .filter(r => r.name === 'CI' && r.head_branch === pr.head.ref &&
+                             r.head_repository?.full_name === `${owner}/${repo}`)
+                .sort(newestFirst)[0];
+              if (!ci || ci.status !== 'completed') return no('wait', 'CI not finished');
+              if (ci.conclusion !== 'success') return no('skip', `CI is ${ci.conclusion}`);
+
+              // Vercel via the classic commit-status API (see wait-for-checks).
+              // 'wait' is safe here: a PR whose preview is still pending gets
+              // its own wait-for-checks run when its CI finishes.
+              const { data: statuses } = await github.rest.repos.listCommitStatusesForRef({
+                owner, repo, ref: sha, per_page: 100
+              });
+              const vercel = statuses.filter(s => s.context === 'Vercel').sort(newestFirst)[0];
+              if (!vercel || vercel.state === 'pending') return no('wait', 'Vercel preview not finished');
+              if (vercel.state !== 'success') return no('skip', `Vercel is ${vercel.state}`);
+
+              // GitHub computes mergeability lazily; ask until it answers.
+              let mergeable = null;
+              for (let i = 0; i < 5 && mergeable === null; i++) {
+                ({ data: { mergeable } } = await github.rest.pulls.get({ owner, repo, pull_number: pr.number }));
+                if (mergeable === null) await sleep(2_000);
+              }
+              if (mergeable !== true) return no('skip', `mergeable=${mergeable}; Dependabot rebases conflicts itself`);
+
+              const { data: cmp } = await github.rest.repos.compareCommits({ owner, repo, base, head: sha });
+              if (cmp.status === 'ahead') return no('ready', 'contains main tip');
+              // A failed merge-ref test is recorded as a status naming the main
+              // commit it ran against. Skip the PR until main moves, so one
+              // incompatible update cannot block every other behind PR.
+              const verified = statuses.filter(s => s.context === 'Dependabot auto-merge verify').sort(newestFirst)[0];
+              if (verified?.state === 'failure' && verified.description?.includes(cmp.base_commit.sha)) {
+                return no('skip', `merge ref already failed against ${cmp.base_commit.sha}`);
+              }
+              return { ...no('behind', `branch is ${cmp.status}`), baseSha: cmp.base_commit.sha };
+            }
+
+            let candidates;
+            if (process.env.ELIGIBLE_PR) {
+              const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: Number(process.env.ELIGIBLE_PR) });
+              candidates = [pr];
+            } else {
+              const prs = await github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', base, per_page: 100 });
+              candidates = prs.filter(pr => pr.user?.login === 'dependabot[bot]')
+                              .sort((a, b) => a.number - b.number);
+            }
+
+            let behind;
+            for (const pr of candidates) {
+              const { state, reason, baseSha } = await evaluate(pr);
+              core.info(`PR #${pr.number}: ${state} (${reason})`);
+              if (state === 'behind' && !behind) behind = { ...pr, baseSha };
+              if (state !== 'ready') continue;
+
+              const { data: result } = await github.rest.pulls.merge({
+                owner, repo, pull_number: pr.number, merge_method: 'squash', sha: pr.head.sha
+              });
+              if (!result.merged) throw new Error(result.message || 'GitHub refused the merge.');
+              core.info(`Merged PR #${pr.number}: ${result.sha}`);
+              // A GITHUB_TOKEN merge starts no push workflows, so re-run this
+              // workflow to re-check the PRs this merge just left behind.
+              await github.rest.actions.createWorkflowDispatch({ owner, repo, workflow_id: 'dependabot-auto-merge.yml', ref: base });
+              return;
+            }
+
+            if (behind) {
+              core.info(`PR #${behind.number} is behind ${base}; re-testing its merge with current ${base}`);
+              core.setOutput('action', 'verify');
+              core.setOutput('pr_number', String(behind.number));
+              core.setOutput('sha', behind.head.sha);
+              core.setOutput('base_sha', behind.baseSha);
+            }
+
+  verify:
+    needs: decide
+    if: always() && needs.decide.outputs.action == 'verify'
+    # Installing and building runs the dependency's own code, so this job gets
+    # a read-only token, no secrets and no persisted checkout credentials. The
+    # merge happens in the next job.
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      base_sha: ${{ steps.revision.outputs.base_sha }}
+    steps:
+      # Build the merge here rather than checking out refs/pull/N/merge, which
+      # GitHub refreshes lazily and can serve built on an old main.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.decide.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Merge the PR head into the main commit decide evaluated
+        id: revision
+        env:
+          EXPECTED_HEAD: ${{ needs.decide.outputs.sha }}
+          BASE_SHA: ${{ needs.decide.outputs.base_sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          git checkout --quiet --detach "$BASE_SHA"
+          git -c user.name=verify -c user.email=verify@localhost merge --no-ff --no-edit "$EXPECTED_HEAD"
+          echo "base_sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
+      # No `cache: 'npm'`: an untested dependency must not write into the
+      # cache main's CI restores.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.x
+          check-latest: true
+      # Same checks as ci.yml; keep the two in sync.
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+
+  verify-failed:
+    needs: [decide, verify]
+    if: always() && needs.verify.result == 'failure'
+    permissions:
+      actions: write
+      statuses: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Record the failure and move on to the other PRs
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        env:
+          EXPECTED_HEAD: ${{ needs.decide.outputs.sha }}
+          TESTED_BASE: ${{ needs.verify.outputs.base_sha || needs.decide.outputs.base_sha }}
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const { owner, repo } = context.repo;
+            const base = context.payload.repository.default_branch;
+            // GITHUB_TOKEN statuses start no workflows, so this cannot loop.
+            await github.rest.repos.createCommitStatus({
+              owner, repo, sha: process.env.EXPECTED_HEAD, state: 'failure',
+              context: 'Dependabot auto-merge verify',
+              description: `Merge ref failed against ${process.env.TESTED_BASE}`,
+              target_url: `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`,
+            });
+            await github.rest.actions.createWorkflowDispatch({ owner, repo, workflow_id: 'dependabot-auto-merge.yml', ref: base });
+
+  merge:
+    needs: [decide, verify]
+    if: always() && needs.verify.result == 'success'
+    permissions:
+      actions: write
       contents: write
       pull-requests: write
     concurrency:
-      # Deliberately repo-wide and NOT per-PR: this is the one section that
-      # must be serialized, so that PR B's final "is my base still current"
-      # check and its merge always happen strictly after PR A's merge has
-      # already landed (or not at all), never against a base that's about
-      # to change out from under it. Safe to share one lane across all PRs
-      # because this job does no polling — one compareCommits + one merge
-      # call — so it can't starve the way the old single-job design did.
-      # queue: max is required here: dependabot.yml can open a whole batch
-      # of PRs at once, and with the default queue (single pending slot)
-      # a third PR becoming eligible while one merge runs and another is
-      # already queued would silently cancel that second PR's merge with
-      # no retry — an eligible patch/minor PR left open with no signal why.
-      group: dependabot-auto-merge-merge-${{ github.repository }}
+      group: dependabot-auto-merge-${{ github.repository }}
       cancel-in-progress: false
       queue: max
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Re-check against current base and merge
+      - name: Merge only against the tested base
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        env:
+          PR_NUMBER: ${{ needs.decide.outputs.pr_number }}
+          EXPECTED_HEAD: ${{ needs.decide.outputs.sha }}
+          TESTED_BASE: ${{ needs.verify.outputs.base_sha }}
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
             const { owner, repo } = context.repo;
-            const pull_number = Number('${{ needs.wait-for-checks.outputs.pr_number }}');
-            const sha = '${{ needs.wait-for-checks.outputs.sha }}';
-
-            const { data: repoInfo } = await github.rest.repos.get({ owner, repo });
-            const base = repoInfo.default_branch;
-
-            // Re-verify right before merging, inside the serialized lane: an
-            // earlier PR merged by a concurrent run of this same job may have
-            // moved `base` since the wait job last checked.
-            const { data: comparison } = await github.rest.repos
-              .compareCommits({ owner, repo, base, head: sha });
-            if (!['ahead', 'identical'].includes(comparison.status)) {
-              core.info(`Skip: PR #${pull_number} branch is ${comparison.status} relative to ${base} (base moved since eligibility check)`);
-              return;
+            const base = context.payload.repository.default_branch;
+            const pull_number = Number(process.env.PR_NUMBER);
+            const sha = process.env.EXPECTED_HEAD;
+            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number });
+            if (pr.state !== 'open' || pr.draft || pr.head.sha !== sha || pr.base.ref !== base ||
+                pr.user.login !== 'dependabot[bot]' || pr.head.repo?.full_name !== `${owner}/${repo}`) {
+              return core.notice(`PR #${pull_number} changed during verification; skipping`);
             }
-
-            const { data: result } = await github.rest.pulls.merge({
-              owner, repo, pull_number, merge_method: 'squash', sha
-            });
-            if (!result.merged) throw new Error(result.message || 'GitHub refused the merge.');
-            core.info(`Merged PR #${pull_number}: ${result.sha}`);
+            const { data: tip } = await github.rest.repos.getCommit({ owner, repo, ref: base });
+            if (tip.sha !== process.env.TESTED_BASE) {
+              core.notice(`PR #${pull_number}: ${base} moved during verification; re-checking`);
+            } else {
+              const { data: result } = await github.rest.pulls.merge({
+                owner, repo, pull_number, merge_method: 'squash', sha
+              });
+              if (!result.merged) throw new Error(result.message || 'GitHub refused the merge.');
+              core.info(`Merged PR #${pull_number}: ${result.sha}`);
+            }
+            await github.rest.actions.createWorkflowDispatch({ owner, repo, workflow_id: 'dependabot-auto-merge.yml', ref: base });
